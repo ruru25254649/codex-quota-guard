@@ -1,0 +1,13 @@
+{
+  "name": "codex-quota-guard",
+  "owner": {
+    "name": "codex-quota-guard"
+  },
+  "plugins": [
+    {
+      "name": "codex-quota-guard",
+      "source": "./plugins/codex-quota-guard",
+      "description": "Keep Codex within shares of the weekly quota you choose: sliding 5-hour and 1-day windows and the official week, shared by every session of a Codex home, following official and banked resets."
+    }
+  ]
+}
