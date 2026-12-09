@@ -15,9 +15,12 @@ Budgets are percentages of the account's weekly Codex quota:
   default `~/.codex`) counts against the same budgets: the TUI, `codex exec`, and app-server
   clients such as codex-subagent. They share one state file under a file lock.
 - **Only the logged-in account counts.** The guard judges the usage of the account the home is
-  logged in to (`tokens.account_id` in `auth.json`; nothing else there is read). A rollout
-  names the account that created it (`creator_account_id`), so sessions of other accounts are
-  left out. The server's usage report names no account, but it is always the logged-in one's.
+  logged in to (`tokens.account_id` in `auth.json`; of the rest only `auth_mode` is looked at). A
+  session counts only when its rollout names that account as its creator
+  (`creator_account_id`): sessions of other accounts and API-key sessions, which name no creator,
+  are left out. An API-key login spends no subscription quota and is never limited. Without a
+  login in `auth.json` (credentials in the system keyring), the latest session's account
+  counts. The server's usage report names no account, but it is always the logged-in one's.
 - **Windows follow the official resets.** The week is Codex's own (it ends at the reset time Codex
   reports), and the 5-hour and 1-day windows never reach back past the latest official reset. That
   covers the weekly rollover, a reset for everyone, and a banked reset credit

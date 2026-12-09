@@ -2,7 +2,7 @@
   "name": "codex-quota-guard",
   "displayName": "Codex Quota Guard",
   "description": "Keep Codex within shares of the weekly quota you choose: sliding 5-hour and 1-day windows and the official week, shared by every session of a Codex home, following official and banked resets.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "keywords": [
     "codex",
     "quota",

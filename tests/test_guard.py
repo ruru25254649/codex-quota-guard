@@ -17,6 +17,7 @@ import codex_quota as q  # noqa: E402
 H = 3600
 NOW = float(int(time.time()))
 ME, OTHER = "acct-me", "acct-other"
+NO_CREATOR = "no-creator"
 WEEK = 7 * 24 * H
 
 
@@ -66,13 +67,14 @@ class Home:
 
     def write(self, readings, name="a", day=NOW, partial=None, account=None):
         """readings: (hours before NOW, used, resets_at) or full rate_limits dicts via (hours, dict).
-        A new rollout names `account` (default: ME; "" for none) as its creator."""
+        A new rollout names `account` (default: ME) as its creator; NO_CREATOR writes the session
+        meta of an API-key session (account-scoped, no creator)."""
         path = self.rollout(name, day)
         new = not os.path.exists(path)
         with open(path, "a") as handle:
             if new:
                 meta = {"id": name, "account_scoped": True}
-                if account != "":
+                if account != NO_CREATOR:
                     meta["creator_account_id"] = account or ME
                 handle.write(json.dumps({"timestamp": iso(NOW - 10 * H), "type": "session_meta", "payload": meta}) + "\n")
             for reading in readings:
@@ -260,7 +262,7 @@ def test_only_the_logged_in_accounts_usage_counts(home):
     home.write([(1, 60, other_resets), (0.5, 64, other_resets)], name="theirs", account=OTHER)
     verdict = q.Guard(home.path).check(NOW, refresh="never")
     assert verdict.week.used == 10 and verdict.week.resets_at == RESETS
-    assert "Sessions of other accounts, not counted: 1" in home.cli("status").stdout
+    assert "Sessions not of this account (other accounts, API keys), not counted: 1" in home.cli("status").stdout
     # Before refusing, the guard asks the server, which answers for the logged-in account.
     home.server(12, RESETS)
     assert home.hook()["decision"] == "block"  # 12% in the last 5 hours
@@ -272,12 +274,42 @@ def test_only_the_logged_in_accounts_usage_counts(home):
     assert verdict.credits is None
 
 
-def test_sessions_that_name_no_account_count_for_the_logged_in_one(home):
-    home.write([(1, 20, RESETS)], name="old-codex", account="")
-    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 20
-    os.remove(os.path.join(home.path, "auth.json"))  # an API-key home: no account to tell apart
-    home.write([(0.5, 30, RESETS)], name="other", account=OTHER)
-    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 30
+def test_sessions_that_name_no_creator_never_count(home):
+    # API-key sessions are account-scoped but name no creator account.
+    home.write([(1, 3, RESETS)], name="mine")
+    home.write([(0.8, 90, RESETS), (0.5, 95, RESETS)], name="api", account=NO_CREATOR)
+    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 3
+    assert home.hook() is None
+    assert "not counted: 1" in home.cli("status").stdout
+    os.remove(os.path.join(home.path, "auth.json"))
+    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 3
+
+
+def test_an_api_key_login_spends_no_quota_and_is_never_limited(home):
+    home.write([(1, 30, RESETS)], name="mine")
+    home.write([(0.5, 95, RESETS)], name="api", account=NO_CREATOR)
+    with open(os.path.join(home.path, "auth.json"), "w") as handle:
+        json.dump({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-test", "tokens": None}, handle)
+    home.server(30, RESETS)
+    assert home.hook() is None and home.hook("PreToolUse") is None
+    out = home.cli("status", "--refresh").stdout
+    assert "Logged in with an API key" in out and "not counted: 2" in out
+    assert home.server_reads() == 0
+
+
+def test_without_a_login_in_auth_json_the_latest_sessions_account_counts(home):
+    # Credentials kept in the system keyring leave no auth.json.
+    os.remove(os.path.join(home.path, "auth.json"))
+    assert "nothing counted" in home.cli("status").stdout
+    home.write([(3, 20, RESETS)], name="mine")
+    other_resets = int(NOW + 5 * 24 * H)
+    home.write([(2, 50, other_resets)], name="theirs", account=OTHER)
+    home.write([(1, 70, RESETS)], name="api", account=NO_CREATOR)
+    verdict = q.Guard(home.path).check(NOW, refresh="never")
+    assert verdict.week.used == 50 and verdict.week.resets_at == other_resets
+    home.write([(0.5, 25, RESETS)], name="mine-again")
+    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 25
+    assert "counting the account of the latest session" in home.cli("status").stdout
 
 
 def test_a_failing_server_read_keeps_the_local_verdict(home):

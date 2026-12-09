@@ -27,7 +27,7 @@ if False:  # for type checkers only: annotations are never evaluated (PEP 563)
     from typing import Any, Dict, List, Optional, Tuple
     Reading = List[Any]
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 # (config key, span in seconds or None for the official week, label)
 WINDOWS = (("five_hour", 5 * 3600, "5-hour"), ("day", 24 * 3600, "1-day"), ("week", None, "weekly"))
@@ -42,6 +42,7 @@ OFF_WORDS = ("off", "0", "false", "no", "disable", "disabled")
 
 # A reading: [time, used percent, resets_at or None, window seconds, source "r"/"s", account id or None]
 STATE_VERSION = 2
+API_KEY = "(api key)"  # the account of an API-key login, which spends no subscription quota
 
 
 class GuardError(Exception):
@@ -58,21 +59,36 @@ def codex_home(path: Optional[str] = None) -> str:
 
 
 def logged_in_account(home: str) -> Optional[str]:
-    """The ChatGPT account the home is logged in to: only `tokens.account_id` of auth.json is read."""
+    """The ChatGPT account the home is logged in to (`tokens.account_id` of auth.json), API_KEY
+    for an API-key login, None when unknown. Nothing else of auth.json is looked at."""
     try:
         with open(os.path.join(home, "auth.json")) as handle:
-            tokens = json.load(handle).get("tokens")
+            auth = json.load(handle)
+        tokens, mode = auth.get("tokens"), auth.get("auth_mode")
     except (OSError, ValueError, AttributeError):
         return None
     account = tokens.get("account_id") if isinstance(tokens, dict) else None
-    return account if isinstance(account, str) and account else None
+    if isinstance(account, str) and account:
+        return account
+    if isinstance(mode, str) and mode.lower().replace("_", "") == "apikey":
+        return API_KEY
+    return None
 
 
 def of_account(readings: List[Reading], account: Optional[str]) -> List[Reading]:
-    """Readings of one account; those of sessions that do not name their account count for any."""
-    if account is None:
-        return list(readings)
-    return [r for r in readings if r[5] is None or r[5] == account]
+    """The readings of one account. A session counts only when it names its creator account and
+    that is `account`: API-key sessions name none. Server readings carry the account asked about;
+    none are taken for an API-key login, which spends no subscription quota."""
+    return [r for r in readings if r[5] is not None and r[5] == account]
+
+
+def latest_creator(readings: List[Reading]) -> Optional[str]:
+    """The account of the latest session that names one: the best guess for a home whose login
+    is not in auth.json (credentials kept in the system keyring)."""
+    for reading in reversed(readings):
+        if reading[5] is not None and reading[5] != API_KEY:
+            return reading[5]
+    return None
 
 
 # ---------------------------------------------------------------- readings
@@ -216,6 +232,8 @@ class Verdict:
         self.credits: Optional[int] = None
         self.server_error: Optional[str] = None
         self.other_sessions = 0
+        self.account: Optional[str] = None
+        self.inferred = False
 
     @property
     def exceeded(self) -> List[Window]:
@@ -529,7 +547,8 @@ class Guard:
 
     @staticmethod
     def _creator(line: bytes, account: Optional[str]) -> Optional[str]:
-        """The account a session belongs to, from its `session_meta` line."""
+        """The account a session belongs to: `creator_account_id` of its `session_meta` line, or
+        None (API-key sessions name no creator)."""
         try:
             event = json.loads(line)
         except ValueError:
@@ -538,7 +557,7 @@ class Guard:
         if not isinstance(payload, dict) or event.get("type") != "session_meta":
             return account
         creator = payload.get("creator_account_id")
-        return creator if isinstance(creator, str) and creator else account
+        return creator if isinstance(creator, str) and creator else None
 
     @staticmethod
     def _reading(line: bytes, account: Optional[str]) -> Optional[Reading]:
@@ -585,12 +604,15 @@ class Guard:
         with Locked(os.path.join(self.dir, "lock")):
             state = self._load_state()
             changed = self._ingest(state, now, transcript)
+            inferred = account is None
+            if inferred:
+                account = latest_creator(state["readings"])
             verdict = evaluate(state["readings"], budgets, now, account)
             server = state.get("server") or {}
             credits = server.get("credits") if server.get("account") == account else None
             error = None
             due = now - float(server.get("at") or 0) >= SERVER_EVERY
-            if refresh == "always" or (refresh == "if-blocked" and verdict.blocked and due):
+            if account != API_KEY and (refresh == "always" or (refresh == "if-blocked" and verdict.blocked and due)):
                 credits, error = self._ask_server(state, now, account)
                 verdict = evaluate(state["readings"], budgets, now, account)
                 changed = True
@@ -598,8 +620,9 @@ class Guard:
                 self._write(self.state_path, state)
         verdict.credits = credits
         verdict.server_error = error
+        verdict.account, verdict.inferred = account, inferred
         verdict.other_sessions = sum(1 for record in state["files"].values()
-                                     if account and record.get("account") not in (None, account))
+                                     if record.get("account") is None or record.get("account") != account)
         return verdict
 
     def status(self, now: float, refresh: bool) -> str:
@@ -609,7 +632,12 @@ class Guard:
         if os.environ.get("CODEX_QUOTA_GUARD", "").lower() in OFF_WORDS:
             lines.append("  (CODEX_QUOTA_GUARD=off in this environment: hooks started from here do not check)")
         week = verdict.week
-        if week is None:
+        if verdict.account == API_KEY:
+            lines.append("Logged in with an API key: no subscription quota is spent, so nothing is limited")
+        elif verdict.inferred:
+            lines.append("No login in auth.json: counting the account of the latest session"
+                         if verdict.account else "No login in auth.json and no session names an account: nothing counted")
+        elif week is None:
             lines.append("Weekly quota: no usage recorded in the current week")
         else:
             lines.append(f"Weekly quota: {number(week.used)}% used; week began "
@@ -626,7 +654,7 @@ class Guard:
         if verdict.last_reading is not None:
             lines.append(f"Last usage reading {clock(verdict.last_reading, now)}")
         if verdict.other_sessions:
-            lines.append(f"Sessions of other accounts, not counted: {verdict.other_sessions}")
+            lines.append(f"Sessions not of this account (other accounts, API keys), not counted: {verdict.other_sessions}")
         if verdict.credits:
             lines.append(f"Banked resets available: {verdict.credits}")
         if verdict.server_error:
