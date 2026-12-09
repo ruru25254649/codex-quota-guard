@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "root=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-}}\"; if [ -n \"$root\" ] && [ -f \"$root/scripts/codex_quota.py\" ]; then exec python3 \"$root/scripts/codex_quota.py\" hook UserPromptSubmit; fi; if command -v codex-quota >/dev/null 2>&1; then exec codex-quota hook UserPromptSubmit; fi; cat >/dev/null 2>&1; exit 0",
+            "command": "root=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-}}\"; if [ -n \"$root\" ] && [ -f \"$root/scripts/hook.py\" ]; then exec python3 -I -S \"$root/scripts/hook.py\" UserPromptSubmit; fi; if command -v codex-quota >/dev/null 2>&1; then exec codex-quota hook UserPromptSubmit; fi; cat >/dev/null 2>&1; exit 0",
             "timeout": 60
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "root=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-}}\"; if [ -n \"$root\" ] && [ -f \"$root/scripts/codex_quota.py\" ]; then exec python3 \"$root/scripts/codex_quota.py\" hook PreToolUse; fi; if command -v codex-quota >/dev/null 2>&1; then exec codex-quota hook PreToolUse; fi; cat >/dev/null 2>&1; exit 0",
+            "command": "root=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-}}\"; if [ -n \"$root\" ] && [ -f \"$root/scripts/hook.py\" ]; then exec python3 -I -S \"$root/scripts/hook.py\" PreToolUse; fi; if command -v codex-quota >/dev/null 2>&1; then exec codex-quota hook PreToolUse; fi; cat >/dev/null 2>&1; exit 0",
             "timeout": 60
           }
         ]

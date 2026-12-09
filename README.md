@@ -14,6 +14,10 @@ Budgets are percentages of the account's weekly Codex quota:
 - **One budget per Codex home, not per session.** Every session of a home (`$CODEX_HOME`, by
   default `~/.codex`) counts against the same budgets: the TUI, `codex exec`, and app-server
   clients such as codex-subagent. They share one state file under a file lock.
+- **Only the logged-in account counts.** The guard judges the usage of the account the home is
+  logged in to (`tokens.account_id` in `auth.json`; nothing else there is read). A rollout
+  names the account that created it (`creator_account_id`), so sessions of other accounts are
+  left out. The server's usage report names no account, but it is always the logged-in one's.
 - **Windows follow the official resets.** The week is Codex's own (it ends at the reset time Codex
   reports), and the 5-hour and 1-day windows never reach back past the latest official reset. That
   covers the weekly rollover, a reset for everyone, and a banked reset credit
@@ -61,6 +65,14 @@ CODEX_QUOTA_GUARD=off codex     # one session without the guard
 
 `--home DIR` picks a Codex home. The settings live in `$CODEX_HOME/quota-guard/config.json` and
 the readings in `state.json` next to it.
+
+## Cost
+
+Every prompt and tool call of every session runs the hook, so it is kept small. A check takes
+about 25 ms, nearly all of it Python starting up. The check itself is a fraction of a
+millisecond: it reads only what the rollouts gained since the last check, imports only `json`,
+loads cached bytecode, and writes its state only when something changed. Asking the server
+(about 1.5 s) happens only before refusing, at most once a minute.
 
 ## Limits
 

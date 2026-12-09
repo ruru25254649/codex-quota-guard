@@ -6,27 +6,28 @@ official week itself, and sliding 5-hour and 1-day windows that never reach back
 official reset (the natural weekly rollover, a reset for everyone, or a banked reset credit).
 All sessions of one Codex home share them. Usage readings come from the home's rollouts (every
 model response records the account's rate limits) and, before anything is refused, from the
-Codex server itself, so a reset that happened elsewhere is seen at once.
+Codex server itself, so a reset that happened elsewhere is seen at once. Only sessions of the
+account the home is logged in to count: a rollout names its creator account, the server does not.
 
 Python 3.9+, standard library only; Linux and macOS.
 """
 from __future__ import annotations
 
-import argparse
-import calendar
+# A hook runs before every prompt and tool call of every session, so only what a check needs is
+# imported up front (json, which brings re); the CLI, the server read and typing load lazily.
 import errno
 import fcntl
 import json
 import os
 import re
-import selectors
-import shutil
-import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.1.0"
+if False:  # for type checkers only: annotations are never evaluated (PEP 563)
+    from typing import Any, Dict, List, Optional, Tuple
+    Reading = List[Any]
+
+VERSION = "0.2.0"
 
 # (config key, span in seconds or None for the official week, label)
 WINDOWS = (("five_hour", 5 * 3600, "5-hour"), ("day", 24 * 3600, "1-day"), ("week", None, "weekly"))
@@ -39,7 +40,8 @@ SERVER_TIMEOUT = 12       # seconds for one server read; two attempts at most
 LOCK_WAIT = 30            # a server read under the lock takes ~1-2 s, at worst ~25 s
 OFF_WORDS = ("off", "0", "false", "no", "disable", "disabled")
 
-Reading = List[Any]  # [time, used percent, resets_at or None, window seconds, source "r"/"s"]
+# A reading: [time, used percent, resets_at or None, window seconds, source "r"/"s", account id or None]
+STATE_VERSION = 2
 
 
 class GuardError(Exception):
@@ -55,9 +57,37 @@ def codex_home(path: Optional[str] = None) -> str:
     return os.path.abspath(os.path.expanduser(path or os.environ.get("CODEX_HOME") or "~/.codex"))
 
 
+def logged_in_account(home: str) -> Optional[str]:
+    """The ChatGPT account the home is logged in to: only `tokens.account_id` of auth.json is read."""
+    try:
+        with open(os.path.join(home, "auth.json")) as handle:
+            tokens = json.load(handle).get("tokens")
+    except (OSError, ValueError, AttributeError):
+        return None
+    account = tokens.get("account_id") if isinstance(tokens, dict) else None
+    return account if isinstance(account, str) and account else None
+
+
+def of_account(readings: List[Reading], account: Optional[str]) -> List[Reading]:
+    """Readings of one account; those of sessions that do not name their account count for any."""
+    if account is None:
+        return list(readings)
+    return [r for r in readings if r[5] is None or r[5] == account]
+
+
 # ---------------------------------------------------------------- readings
 
 _STAMP = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+
+
+def timegm(year: int, month: int, day: int, hour: int, minute: int, second: int) -> int:
+    """calendar.timegm without importing calendar: days from the civil date (H. Hinnant)."""
+    year -= month <= 2
+    era = year // 400
+    of_era = year - era * 400
+    of_year = (153 * (month + (-3 if month > 2 else 9)) + 2) // 5 + day - 1
+    days = era * 146097 + of_era * 365 + of_era // 4 - of_era // 100 + of_year - 719468
+    return days * 86400 + hour * 3600 + minute * 60 + second
 
 
 def parse_time(text: Any) -> Optional[float]:
@@ -65,7 +95,7 @@ def parse_time(text: Any) -> Optional[float]:
     if not match:
         return None
     fields = [int(g) for g in match.groups()[:6]]
-    seconds = calendar.timegm((fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], 0, 0, 0))
+    seconds = timegm(*fields)
     seconds += float(match.group(7) or 0)
     zone = match.group(8)
     if zone and zone != "Z":
@@ -157,9 +187,14 @@ def weeks(readings: List[Reading]) -> List[Week]:
 
 
 def compact(readings: List[Reading], now: float) -> List[Reading]:
-    """Keep only the readings that matter: each week's first and every rise in usage."""
-    recent = [r for r in readings if r[0] >= now - HISTORY]
-    return [point[2] for week in weeks(recent) for point in week.points]
+    """Keep only the readings that matter, account by account: each week's first reading and
+    every rise in usage."""
+    accounts: Dict[Optional[str], List[Reading]] = {}
+    for reading in readings:
+        if reading[0] >= now - HISTORY:
+            accounts.setdefault(reading[5], []).append(reading)
+    kept = [point[2] for group in accounts.values() for week in weeks(group) for point in week.points]
+    return sorted(kept, key=lambda r: r[0])
 
 
 # ---------------------------------------------------------------- verdicts
@@ -180,6 +215,7 @@ class Verdict:
         self.last_reading = last_reading
         self.credits: Optional[int] = None
         self.server_error: Optional[str] = None
+        self.other_sessions = 0
 
     @property
     def exceeded(self) -> List[Window]:
@@ -195,7 +231,8 @@ class Verdict:
         return None if None in times or not times else max(t for t in times if t is not None)
 
 
-def evaluate(readings: List[Reading], budgets: Dict[str, Any], now: float) -> Verdict:
+def evaluate(readings: List[Reading], budgets: Dict[str, Any], now: float, account: Optional[str]) -> Verdict:
+    readings = of_account(readings, account)
     found = weeks(readings)
     week = found[-1] if found else None
     if week is not None and week.resets_at is not None and now >= week.resets_at:
@@ -266,6 +303,7 @@ def agent_message(verdict: Verdict, now: float) -> str:
 # ---------------------------------------------------------------- server
 
 def find_codex() -> str:
+    import shutil
     candidates = [os.environ.get("CODEX_QUOTA_GUARD_CODEX"), shutil.which("codex"), "~/.local/bin/codex",
                   "/opt/homebrew/bin/codex", "/usr/local/bin/codex"]
     for candidate in candidates:
@@ -277,6 +315,8 @@ def find_codex() -> str:
 
 
 def read_server_once(codex: str, home: str, timeout: float) -> Dict[str, Any]:
+    import selectors
+    import subprocess
     process = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL, env=dict(os.environ, CODEX_HOME=home))
     assert process.stdin is not None and process.stdout is not None
@@ -397,11 +437,11 @@ class Guard:
         try:
             with open(self.state_path) as handle:
                 state = json.load(handle)
-            if isinstance(state, dict) and state.get("version") == 1:
+            if isinstance(state, dict) and state.get("version") == STATE_VERSION:
                 return state
         except (FileNotFoundError, ValueError):
             pass
-        return {"version": 1, "files": {}, "readings": [], "server": {}}
+        return {"version": STATE_VERSION, "files": {}, "readings": [], "server": {}}
 
     def _write(self, path: str, data: Dict[str, Any]) -> None:
         temporary = f"{path}.{os.getpid()}.tmp"
@@ -422,7 +462,11 @@ class Guard:
                 return []
 
         for year in numbered(root):
+            if year < oldest[:4]:
+                continue
             for month in numbered(os.path.join(root, year)):
+                if year + month.zfill(2) < oldest[:6]:
+                    continue
                 for day in numbered(os.path.join(root, year, month)):
                     if year + month.zfill(2) + day.zfill(2) < oldest:
                         continue
@@ -438,22 +482,24 @@ class Guard:
             found.add(os.path.abspath(transcript))
         return sorted(found)
 
-    def _ingest(self, state: Dict[str, Any], now: float, transcript: Optional[str]) -> None:
-        files: Dict[str, Dict[str, int]] = state["files"]
+    def _ingest(self, state: Dict[str, Any], now: float, transcript: Optional[str]) -> bool:
+        """Read what the rollouts gained since last time; tell whether the state changed."""
+        files: Dict[str, Dict[str, Any]] = state["files"]
         fresh: List[Reading] = []
+        changed = False
         for path in self._rollouts(state, now, transcript):
             try:
                 info = os.stat(path)
             except OSError:
-                files.pop(path, None)
+                changed |= files.pop(path, None) is not None
                 continue
             if info.st_mtime < now - HISTORY:
-                files.pop(path, None)
+                changed |= files.pop(path, None) is not None
                 continue
             record = files.get(path) or {}
-            offset = int(record.get("offset", 0))
+            offset, account = int(record.get("offset", 0)), record.get("account")
             if record.get("inode") != info.st_ino or info.st_size < offset:
-                offset = 0
+                offset, account = 0, None
             if info.st_size == offset and path in files:
                 continue
             try:
@@ -463,19 +509,39 @@ class Guard:
                         if not line.endswith(b"\n"):
                             break  # still being written; read it next time
                         offset += len(line)
-                        if b'"token_count"' in line and b'"rate_limits"' in line:
-                            reading = self._reading(line)
+                        if b'"session_meta"' in line:
+                            account = self._creator(line, account)
+                        elif b'"token_count"' in line and b'"rate_limits"' in line:
+                            reading = self._reading(line, account)
                             if reading is not None:
                                 fresh.append(reading)
             except OSError:
                 continue
-            files[path] = {"offset": offset, "inode": info.st_ino}
-        if fresh:
-            state["readings"] = state["readings"] + fresh
-        state["readings"] = compact(state["readings"], now)
+            updated = {"offset": offset, "inode": info.st_ino, "account": account}
+            if updated != record:
+                files[path] = updated
+                changed = True
+        readings = compact(state["readings"] + fresh, now)
+        if readings != state["readings"]:
+            state["readings"] = readings
+            changed = True
+        return changed
 
     @staticmethod
-    def _reading(line: bytes) -> Optional[Reading]:
+    def _creator(line: bytes, account: Optional[str]) -> Optional[str]:
+        """The account a session belongs to, from its `session_meta` line."""
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return account
+        payload = event.get("payload") if isinstance(event, dict) else None
+        if not isinstance(payload, dict) or event.get("type") != "session_meta":
+            return account
+        creator = payload.get("creator_account_id")
+        return creator if isinstance(creator, str) and creator else account
+
+    @staticmethod
+    def _reading(line: bytes, account: Optional[str]) -> Optional[Reading]:
         try:
             event = json.loads(line)
         except ValueError:
@@ -487,11 +553,11 @@ class Guard:
         at = parse_time(event.get("timestamp"))
         if window is None or at is None:
             return None
-        return [at, window[0], window[1], window[2], "r"]
+        return [at, window[0], window[1], window[2], "r", account]
 
-    def _ask_server(self, state: Dict[str, Any], now: float) -> Tuple[Optional[int], Optional[str]]:
+    def _ask_server(self, state: Dict[str, Any], now: float, account: Optional[str]) -> Tuple[Optional[int], Optional[str]]:
         server = state.setdefault("server", {})
-        server["at"] = now
+        server.update(at=now, account=account, credits=None)
         try:
             result = read_server(self.home)
         except GuardError as failure:
@@ -506,27 +572,34 @@ class Guard:
         if window is None:
             server["error"] = "the Codex server reported no weekly limit for this account"
             return credits, server["error"]
-        state["readings"] = compact(state["readings"] + [[now, window[0], window[1], window[2], "s"]], now)
+        reading = [now, window[0], window[1], window[2], "s", account]
+        state["readings"] = compact(state["readings"] + [reading], now)
         return credits, None
 
     def check(self, now: float, transcript: Optional[str] = None, refresh: str = "if-blocked") -> Verdict:
         """Read new usage and judge it. `refresh`: "if-blocked" asks the server before refusing
         (at most once a minute), "always" asks it now, "never" stays local."""
         budgets = self.config()["budgets"]
+        account = logged_in_account(self.home)
         os.makedirs(self.dir, exist_ok=True)
         with Locked(os.path.join(self.dir, "lock")):
             state = self._load_state()
-            self._ingest(state, now, transcript)
-            verdict = evaluate(state["readings"], budgets, now)
+            changed = self._ingest(state, now, transcript)
+            verdict = evaluate(state["readings"], budgets, now, account)
             server = state.get("server") or {}
-            credits, error = server.get("credits"), None
+            credits = server.get("credits") if server.get("account") == account else None
+            error = None
             due = now - float(server.get("at") or 0) >= SERVER_EVERY
             if refresh == "always" or (refresh == "if-blocked" and verdict.blocked and due):
-                credits, error = self._ask_server(state, now)
-                verdict = evaluate(state["readings"], budgets, now)
-            self._write(self.state_path, state)
+                credits, error = self._ask_server(state, now, account)
+                verdict = evaluate(state["readings"], budgets, now, account)
+                changed = True
+            if changed or not os.path.exists(self.state_path):
+                self._write(self.state_path, state)
         verdict.credits = credits
         verdict.server_error = error
+        verdict.other_sessions = sum(1 for record in state["files"].values()
+                                     if account and record.get("account") not in (None, account))
         return verdict
 
     def status(self, now: float, refresh: bool) -> str:
@@ -552,6 +625,8 @@ class Guard:
             lines.append(f"  no limit: {', '.join(unused)}")
         if verdict.last_reading is not None:
             lines.append(f"Last usage reading {clock(verdict.last_reading, now)}")
+        if verdict.other_sessions:
+            lines.append(f"Sessions of other accounts, not counted: {verdict.other_sessions}")
         if verdict.credits:
             lines.append(f"Banked resets available: {verdict.credits}")
         if verdict.server_error:
@@ -614,6 +689,10 @@ def parse_budget(text: str) -> Tuple[str, Optional[float]]:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) == 2 and argv[0] == "hook" and argv[1] in ("UserPromptSubmit", "PreToolUse"):
+        return hook_main(argv[1])  # the hot path: no argparse
+    import argparse
     parser = argparse.ArgumentParser(
         prog="codex-quota",
         description="Keep Codex within shares of the weekly quota: sliding 5-hour and 1-day windows "

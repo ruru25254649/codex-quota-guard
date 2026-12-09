@@ -16,6 +16,7 @@ import codex_quota as q  # noqa: E402
 
 H = 3600
 NOW = float(int(time.time()))
+ME, OTHER = "acct-me", "acct-other"
 WEEK = 7 * 24 * H
 
 
@@ -41,6 +42,13 @@ class Home:
         self.log = os.path.join(self.path, "fake-codex.log")
         self.limits = None
         self.config({"budgets": {"five_hour": 8, "day": 15, "week": 100}})
+        self.login(ME)
+
+    def login(self, account):
+        with open(os.path.join(self.path, "auth.json"), "w") as handle:
+            json.dump({"auth_mode": "chatgpt", "OPENAI_API_KEY": None,
+                       "tokens": {"id_token": "x", "access_token": "x", "refresh_token": "x", "account_id": account}},
+                      handle)
 
     def config(self, config=None):
         path = os.path.join(self.path, "quota-guard", "config.json")
@@ -56,11 +64,17 @@ class Home:
         os.makedirs(folder, exist_ok=True)
         return os.path.join(folder, f"rollout-{name}.jsonl")
 
-    def write(self, readings, name="a", day=NOW, partial=None):
-        """readings: (hours before NOW, used, resets_at) or full rate_limits dicts via (hours, dict)."""
+    def write(self, readings, name="a", day=NOW, partial=None, account=None):
+        """readings: (hours before NOW, used, resets_at) or full rate_limits dicts via (hours, dict).
+        A new rollout names `account` (default: ME; "" for none) as its creator."""
         path = self.rollout(name, day)
+        new = not os.path.exists(path)
         with open(path, "a") as handle:
-            handle.write(json.dumps({"timestamp": iso(NOW - 10 * H), "type": "session_meta", "payload": {}}) + "\n")
+            if new:
+                meta = {"id": name, "account_scoped": True}
+                if account != "":
+                    meta["creator_account_id"] = account or ME
+                handle.write(json.dumps({"timestamp": iso(NOW - 10 * H), "type": "session_meta", "payload": meta}) + "\n")
             for reading in readings:
                 limits = reading[1] if isinstance(reading[1], dict) else snapshot(reading[1], reading[2])
                 handle.write(json.dumps(event(NOW - reading[0] * H, limits)) + "\n")
@@ -240,6 +254,32 @@ def test_other_limits_and_short_windows_are_ignored_and_weekly_secondary_is_used
     assert verdict.week.used == 12 and verdict.week.resets_at == RESETS
 
 
+def test_only_the_logged_in_accounts_usage_counts(home):
+    home.write([(2, 10, RESETS)], name="mine")
+    other_resets = int(NOW + 5 * 24 * H)
+    home.write([(1, 60, other_resets), (0.5, 64, other_resets)], name="theirs", account=OTHER)
+    verdict = q.Guard(home.path).check(NOW, refresh="never")
+    assert verdict.week.used == 10 and verdict.week.resets_at == RESETS
+    assert "Sessions of other accounts, not counted: 1" in home.cli("status").stdout
+    # Before refusing, the guard asks the server, which answers for the logged-in account.
+    home.server(12, RESETS)
+    assert home.hook()["decision"] == "block"  # 12% in the last 5 hours
+    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 12
+    # Log in to the other account: its sessions count, and the server reading taken for ours does not.
+    home.login(OTHER)
+    verdict = q.Guard(home.path).check(NOW, refresh="never")
+    assert verdict.week.used == 64 and verdict.week.resets_at == other_resets
+    assert verdict.credits is None
+
+
+def test_sessions_that_name_no_account_count_for_the_logged_in_one(home):
+    home.write([(1, 20, RESETS)], name="old-codex", account="")
+    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 20
+    os.remove(os.path.join(home.path, "auth.json"))  # an API-key home: no account to tell apart
+    home.write([(0.5, 30, RESETS)], name="other", account=OTHER)
+    assert q.Guard(home.path).check(NOW, refresh="never").week.used == 30
+
+
 def test_a_failing_server_read_keeps_the_local_verdict(home):
     home.write([(1, 30, RESETS)])
     blocked = home.hook()
@@ -321,3 +361,36 @@ def test_parse_time():
     assert q.parse_time("2026-12-08T13:34:52.832Z") == pytest.approx(1796736892.832)
     assert q.parse_time("2026-12-08T22:34:52+09:00") == 1796736892
     assert q.parse_time("yesterday") is None
+
+
+def test_timegm_matches_the_calendar_module():
+    import calendar
+    import random
+    rng = random.Random(7)
+    for _ in range(2000):
+        fields = (rng.randint(1970, 2200), rng.randint(1, 12), rng.randint(1, 28), rng.randint(0, 23),
+                  rng.randint(0, 59), rng.randint(0, 59))
+        assert q.timegm(*fields) == calendar.timegm(fields + (0, 0, 0))
+    for year in (2000, 2024, 2100):
+        assert q.timegm(year, 2, 29 if year != 2100 else 28, 12, 0, 0) == calendar.timegm((year, 2, 29 if year != 2100 else 28, 12, 0, 0, 0, 0, 0))
+        assert q.timegm(year, 3, 1, 0, 0, 0) == calendar.timegm((year, 3, 1, 0, 0, 0, 0, 0, 0))
+
+
+def test_a_hook_loads_only_what_a_check_needs_and_writes_only_changes(home):
+    home.write([(1, 3, RESETS)])
+    code = ("import sys; sys.path.insert(0, %r); sys.argv = ['codex-quota', 'hook', 'PreToolUse']\n"
+            "import codex_quota; codex_quota.main()\n"
+            "heavy = [m for m in ('argparse', 'typing', 'calendar', 'subprocess', 'selectors', 'shutil') if m in sys.modules]\n"
+            "sys.stderr.write(','.join(heavy))" % os.path.dirname(SCRIPT))
+    run = lambda: subprocess.run([sys.executable, "-I", "-S", "-c", code], input="{}", capture_output=True,
+                                 text=True, env=home.env(), timeout=60)
+    done = run()
+    assert done.returncode == 0 and done.stdout == "" and done.stderr == ""
+    state = os.path.join(home.path, "quota-guard", "state.json")
+    before = os.stat(state)
+    assert run().stderr == ""
+    after = os.stat(state)
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)  # nothing new: no write
+    home.write([(0.5, 4, RESETS)], name="b")
+    run()
+    assert os.stat(state).st_ino != before.st_ino  # a new reading: written (replaced)
